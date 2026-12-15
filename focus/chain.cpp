@@ -990,6 +990,23 @@ struct Counts {
     uint32_t draws = 0, dispatches = 0, barriers = 0, copies = 0, skippedWrites = 0, clears = 0, imm = 0;
 };
 
+// The replay's trail: where the live replay is (list, op, op type), read by the replay watch and after a fault.
+std::atomic<uint64_t> g_crumb{0};
+std::atomic<int64_t> g_replayT0{0};  // QueryPerformanceCounter at the live replay's start (0: not replaying)
+inline void crumb(uint32_t li, uint32_t j, Op op) {
+    g_crumb.store((uint64_t(li) << 40) | (uint64_t(j & 0xffffffffu) << 8) | uint64_t(uint8_t(op)),
+                  std::memory_order_relaxed);
+}
+uint32_t crumb_list(uint64_t k) {
+    return uint32_t(k >> 40);
+}
+uint32_t crumb_op(uint64_t k) {
+    return uint32_t((k >> 8) & 0xffffffffu);
+}
+Op crumb_type(uint64_t k) {
+    return static_cast<Op>(uint8_t(k & 0xff));
+}
+
 // 4. One replay of the whole chain.
 using SkipSet = std::set<std::pair<uint32_t, uint32_t>>;
 void replay_list(Chain& c, ID3D12GraphicsCommandList* l, const ListRec* lr, uint32_t li, Counts& n, const SkipSet& skip,
@@ -999,6 +1016,7 @@ void replay_list(Chain& c, ID3D12GraphicsCommandList* l, const ListRec* lr, uint
         for (uint32_t j = 0; j < lr->ops.size() && j < limit; ++j) {
             if (skip.count({li, j})) continue;
             const Rec& r = lr->ops[j];
+            crumb(li, j, r.op);
             const uint8_t* p = lr->arena.data() + r.off;
             switch (r.op) {
                 case Op::RootSigG:
@@ -1868,6 +1886,8 @@ struct Live {
     bool fixPending[kRing] = {};
     float fixTan[kRing][2] = {};
     bool camOk[2] = {};
+    bool leftSkipped = false;            // this frame's left eye ran without a camera: not replayed
+    bool camGate = false;                // the last run waited for a camera (logged when it changes)
     float zoomUsed = 0, zoomUsedY = 0;   // the zoom the focus image was last drawn with (under gazeMutex)
     float zoomY = 0;                     // the vertical zoom (0: as zoom)
     std::string stopWhy;                 // the safety stop's reason (empty: running)
@@ -2142,6 +2162,85 @@ void fix_take(Live& g, int slot) {
     }
 }
 
+// The live replay with a net: a fault in it (an access violation, in this mod or in the driver it calls) stops the
+// focus views instead of the game. What it caught is kept for the log.
+DWORD g_faultCode = 0;
+void* g_faultAt = nullptr;
+int replay_filter(EXCEPTION_POINTERS* e) {
+    const DWORD k = e->ExceptionRecord->ExceptionCode;
+    if (k != EXCEPTION_ACCESS_VIOLATION && k != EXCEPTION_IN_PAGE_ERROR && k != EXCEPTION_ILLEGAL_INSTRUCTION &&
+        k != EXCEPTION_PRIV_INSTRUCTION && k != EXCEPTION_INT_DIVIDE_BY_ZERO && k != EXCEPTION_ARRAY_BOUNDS_EXCEEDED)
+        return EXCEPTION_CONTINUE_SEARCH;
+    g_faultCode = k;
+    g_faultAt = e->ExceptionRecord->ExceptionAddress;
+    return EXCEPTION_EXECUTE_HANDLER;
+}
+void replay_all(Chain& c, ID3D12GraphicsCommandList* l, Counts& n, const SkipSet& skip) {
+    for (uint32_t li = 0; li < c.lists.size(); ++li) replay_list(c, l, c.lists[li], li, n, skip, ~0u);
+}
+bool replay_guarded(Chain& c, ID3D12GraphicsCommandList* l, Counts& n, const SkipSet& skip) {
+    __try {
+        replay_all(c, l, n, skip);
+        return true;
+    } __except (replay_filter(GetExceptionInformation())) {
+        return false;
+    }
+}
+// "module+0xoffset" for an address
+std::string where_in(void* at) {
+    HMODULE m = nullptr;
+    char name[MAX_PATH] = "?";
+    if (GetModuleHandleExA(GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS | GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT,
+                           reinterpret_cast<LPCSTR>(at), &m) &&
+        GetModuleFileNameA(m, name, MAX_PATH)) {
+        const char* base = std::strrchr(name, '\\');
+        char out[MAX_PATH + 32];
+        std::snprintf(out, sizeof(out), "%s+0x%llx", base ? base + 1 : name,
+                      (unsigned long long)(reinterpret_cast<uintptr_t>(at) - reinterpret_cast<uintptr_t>(m)));
+        return out;
+    }
+    char out[32];
+    std::snprintf(out, sizeof(out), "0x%p", at);
+    return out;
+}
+
+// The replay watch: a replay still running after 1 s (a hang, or the game's own crash handler at work) writes where it
+// is, so a lost game still leaves its spot in the log.
+void replay_watch_start() {
+    static bool started = false;
+    if (started) return;
+    started = true;
+    HANDLE t = CreateThread(
+        nullptr, 0,
+        [](LPVOID) -> DWORD {
+            LARGE_INTEGER fr;
+            QueryPerformanceFrequency(&fr);
+            int64_t told = 0;
+            int toldN = 0;
+            for (;;) {
+                Sleep(250);
+                const int64_t t0 = g_replayT0.load();
+                if (!t0) continue;
+                if (t0 != told) {
+                    told = t0;
+                    toldN = 0;
+                }
+                LARGE_INTEGER now;
+                QueryPerformanceCounter(&now);
+                const double ms = 1000.0 * double(now.QuadPart - t0) / double(fr.QuadPart);
+                if (toldN < 3 && ms > 1000.0 * (toldN + 1) && g_log) {
+                    ++toldN;
+                    const uint64_t k = g_crumb.load();
+                    std::fprintf(g_log, "replay watch: the replay still runs after %.0f ms, at list %u op %u (%s)\n",
+                                 ms, crumb_list(k), crumb_op(k), op_name(crumb_type(k)));
+                    std::fflush(g_log);
+                }
+            }
+        },
+        nullptr, 0, nullptr);
+    if (t) CloseHandle(t);
+}
+
 void live_run(ID3D12CommandQueue* q, std::vector<const ListRec*>& lists, bool partial = false) {
     Live& g = g_live;
     LARGE_INTEGER t0, t1, fq;
@@ -2217,6 +2316,28 @@ void live_run(ID3D12CommandQueue* q, std::vector<const ListRec*>& lists, bool pa
     g.camOk[g.eye] = g_camHits > 0 || g.zoom == 1.0f;
     g.scanNext = false;
     step("remapped");
+    // No camera (a loading screen, a menu): nothing replayed, the game's eyes go on as they are. The right eye's own
+    // pass goes on from the left chain's shadows, so it waits for a left eye that ran in this frame.
+    {
+        const bool noCam = !g.camOk[g.eye] || (g.eye == 1 && partial && g.leftSkipped);
+        if (g.eye == 0) g.leftSkipped = noCam;
+        if (noCam != g.camGate) {
+            g.camGate = noCam;
+            const bool qq = g_quiet;
+            g_quiet = false;
+            L(noCam ? "live: frame %u: no camera of the game's (a loading screen or a menu): the focus views wait"
+                    : "live: frame %u: the game's camera found: the focus views are drawn",
+              g.frames);
+            g_quiet = qq;
+        }
+        if (noCam) {
+            g.l->Close();
+            g.slotTimed[slot] = false;
+            g.fixPending[slot] = false;
+            g.outReady = false;
+            return;
+        }
+    }
 
     std::map<ID3D12Resource*, std::vector<D3D12_RESOURCE_STATES>> saved;
     for (auto& kv : c.shadows) saved[kv.first] = kv.second.now;
@@ -2252,7 +2373,25 @@ void live_run(ID3D12CommandQueue* q, std::vector<const ListRec*>& lists, bool pa
         g.l->ResolveQueryData(lqh, D3D12_QUERY_TYPE_TIMESTAMP, 0, nl + 1, lrb, 0);
     }
 #else
-    for (uint32_t li = 0; li < c.lists.size(); ++li) replay_list(c, g.l, c.lists[li], li, n, skip, ~0u);
+    {
+        LARGE_INTEGER rs;
+        QueryPerformanceCounter(&rs);
+        g_replayT0.store(rs.QuadPart);
+        const bool ok = replay_guarded(c, g.l, n, skip);
+        g_replayT0.store(0);
+        if (!ok) {
+            const uint64_t k = g_crumb.load();
+            // the list is left as the fault left it: never closed, run or reset again (the focus views stop)
+            for (auto& kv : c.shadows) kv.second.now = saved[kv.first];
+            g.slotTimed[slot] = false;
+            g.fixPending[slot] = false;
+            char why[256];
+            std::snprintf(why, sizeof(why), "the replay faulted (0x%08lX in %s) at list %u op %u (%s)", g_faultCode,
+                          where_in(g_faultAt).c_str(), crumb_list(k), crumb_op(k), op_name(crumb_type(k)));
+            live_stop(why);
+            return;
+        }
+    }
 #endif
     {
         if (g.eye == 0) fix_record(g, slot);
@@ -2476,6 +2615,7 @@ bool live_start(ID3D12Device* d, ID3D12Resource* eyeTex, uint32_t eye, float zoo
         return false;
     }
     set_after_submit(&live_after_submit);
+    replay_watch_start();
     L("live: started, eye %u, zoom %.2f", eye, zoom);
     return true;
 }
