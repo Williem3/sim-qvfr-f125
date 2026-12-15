@@ -1,0 +1,24 @@
+{
+  "abi": 1,
+  "id": "f125",
+  "name": "F1 25 focus views",
+  "description": "Quad views for F1 25: the focus views are drawn by replaying the game's own command lists with the camera narrowed to the focus box. D3D12 API hooks only.",
+  "author": "Sele81",
+  "version": "0.2.0",
+  "source": "https://github.com/Sele81/sim-qvfr-f125",
+  "license": "MIT",
+  "dll": "sim-qvfr-f125.dll",
+  "games": [{
+    "id": "f125",
+    "name": "F1 25",
+    "short": "F1",
+    "exe": "F1_25.exe",
+    "steamFolder": "F1 25",
+    "steamAppId": "3059520",
+    "launchArgs": "-vr",
+    "accent": "#e10600",
+    "openvr": { "dll": "openvr_api.dll", "provide": "opencomposite" },
+    "antiCheat": ["EAAntiCheat.GameService.exe", "EAAntiCheat.GameServiceLauncher.exe"],
+    "antiCheatStart": "EAAntiCheat.GameServiceLauncher.exe"
+  }]
+}

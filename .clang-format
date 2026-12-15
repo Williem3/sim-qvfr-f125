@@ -1,0 +1,14 @@
+# Sim-QVFR C++ formatting. Apply to new and changed lines only (git clang-format), never a whole-file reformat.
+BasedOnStyle: Google
+IndentWidth: 4
+ColumnLimit: 120
+AccessModifierOffset: -2
+PointerAlignment: Left
+DerivePointerAlignment: false
+AllowShortFunctionsOnASingleLine: Inline
+AllowShortIfStatementsOnASingleLine: WithoutElse
+AllowShortLoopsOnASingleLine: true
+IncludeBlocks: Preserve
+SortIncludes: Never
+ReflowComments: false
+SpacesBeforeTrailingComments: 2

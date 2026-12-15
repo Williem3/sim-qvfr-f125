@@ -1,0 +1,20 @@
+{
+  "abi": 1,
+  "id": "f1test",
+  "name": "F1 test program (focus mod test)",
+  "description": "Development only: the F1 25 focus mod in a small D3D12/OpenVR test program without anti-cheat.",
+  "author": "Sele81",
+  "version": "0.2.0",
+  "source": "https://github.com/Sele81/sim-qvfr-f125",
+  "license": "MIT",
+  "dll": "sim-qvfr-f1test.dll",
+  "games": [
+    {
+      "id": "f1test",
+      "name": "F1 test program",
+      "short": "F1T",
+      "exe": "F1TestGame.exe",
+      "accent": "#00a0e0"
+    }
+  ]
+}
