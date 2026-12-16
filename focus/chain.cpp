@@ -57,6 +57,76 @@ void L(const char* fmt, ...) {
     std::fflush(g_log);
 }
 
+// The crash trail: a small file mapped into memory that names, at every step, where the focus views' work is (and
+// the replay's list and op). A mapped file's pages reach the disk even when the process dies, so the next launch logs
+// where the last one ended: in which step of ours, or outside our work (after which step).
+struct Trail {
+    char magic[8];
+    uint32_t frame;     // the focus views' frame
+    uint32_t inside;    // 1: in our work now; 0: outside it
+    uint64_t crumb;     // the replay's list, op and op type (see crumb)
+    int64_t qpc;        // when the step began
+    int32_t removed;    // the device's removed reason once it was seen (0: never)
+    char stage[60];     // the step
+    char lastDone[60];  // the last step finished before leaving our work
+};
+Trail* g_trail = nullptr;
+uint32_t g_trailFrame = 0;
+void trail_copy(char (&dst)[60], const char* s) {
+    size_t i = 0;
+    for (; s && s[i] && i + 1 < sizeof(dst); ++i) dst[i] = s[i];
+    dst[i] = 0;
+}
+void trail(const char* stage) {
+    Trail* t = g_trail;
+    if (!t) return;
+    LARGE_INTEGER q;
+    QueryPerformanceCounter(&q);
+    t->frame = g_trailFrame;
+    t->qpc = q.QuadPart;
+    trail_copy(t->stage, stage);
+}
+// Our work's entry points (on the game's threads) nest: the trail is inside while any of them runs.
+struct TrailScope {
+    explicit TrailScope(const char* s) {
+        if (!g_trail) return;
+        ++g_trail->inside;
+        trail(s);
+    }
+    ~TrailScope() {
+        Trail* t = g_trail;
+        if (!t || !t->inside) return;
+        if (--t->inside == 0) trail_copy(t->lastDone, t->stage);
+    }
+};
+void trail_open(const std::string& logPath) {
+    const std::string path = logPath + ".trail";
+    HANDLE f = CreateFileA(path.c_str(), GENERIC_READ | GENERIC_WRITE, FILE_SHARE_READ, nullptr, OPEN_ALWAYS,
+                           FILE_ATTRIBUTE_NORMAL, nullptr);
+    if (f == INVALID_HANDLE_VALUE) return;
+    HANDLE m = CreateFileMappingA(f, nullptr, PAGE_READWRITE, 0, 4096, nullptr);
+    CloseHandle(f);  // the mapping keeps the file
+    if (!m) return;
+    Trail* t = static_cast<Trail*>(MapViewOfFile(m, FILE_MAP_ALL_ACCESS, 0, 0, 4096));
+    CloseHandle(m);  // the view keeps the mapping
+    if (!t) return;
+    if (std::memcmp(t->magic, "F1FTRAIL", 8) == 0) {
+        t->stage[59] = t->lastDone[59] = 0;
+        if (t->inside)
+            L("trail: the last launch ended inside the focus views' work: frame %u, step '%s', replay list %u op %u "
+              "(%s)%s",
+              t->frame, t->stage, unsigned(t->crumb >> 40), unsigned((t->crumb >> 8) & 0xffffffffu),
+              op_name(static_cast<Op>(uint8_t(t->crumb & 0xff))), t->removed ? "; the device had been removed" : "");
+        else
+            L("trail: the last launch ended outside the focus views' work: frame %u, after step '%s'%s", t->frame,
+              t->lastDone, t->removed ? "; the device had been removed" : "");
+        if (t->removed) L("trail: the device's removed reason then: 0x%08X", unsigned(t->removed));
+    }
+    std::memset(t, 0, sizeof(Trail));
+    std::memcpy(t->magic, "F1FTRAIL", 8);
+    g_trail = t;
+}
+
 ID3D12Resource* make_buffer(ID3D12Device* d, D3D12_HEAP_TYPE t, uint64_t size, D3D12_RESOURCE_STATES s) {
     D3D12_HEAP_PROPERTIES hp{};
     hp.Type = t;
@@ -782,6 +852,7 @@ void remap_descriptors(Chain& c, uint32_t eye, float zoom, float cx, float cy, I
     QueryPerformanceCounter(&t0);
     QueryPerformanceFrequency(&fr);
     auto mark = [&](const char* w, size_t a, size_t b) {
+        trail(w);
         if (calls > 6 || !g_log) return;
         LARGE_INTEGER tn;
         QueryPerformanceCounter(&tn);
@@ -1073,8 +1144,9 @@ struct Counts {
 std::atomic<uint64_t> g_crumb{0};
 std::atomic<int64_t> g_replayT0{0};  // QueryPerformanceCounter at the live replay's start (0: not replaying)
 inline void crumb(uint32_t li, uint32_t j, Op op) {
-    g_crumb.store((uint64_t(li) << 40) | (uint64_t(j & 0xffffffffu) << 8) | uint64_t(uint8_t(op)),
-                  std::memory_order_relaxed);
+    const uint64_t k = (uint64_t(li) << 40) | (uint64_t(j & 0xffffffffu) << 8) | uint64_t(uint8_t(op));
+    g_crumb.store(k, std::memory_order_relaxed);
+    if (g_trail) g_trail->crumb = k;
 }
 uint32_t crumb_list(uint64_t k) {
     return uint32_t(k >> 40);
@@ -2381,7 +2453,9 @@ void live_run(ID3D12CommandQueue* q, std::vector<const ListRec*>& lists, bool pa
     Live& g = g_live;
     LARGE_INTEGER t0, t1, fq;
     QueryPerformanceCounter(&t0);
+    TrailScope trailScope("live run");
     auto step = [&](const char* w) {
+        trail(w);
         if (g.frames < 6 && g_log) {
             LARGE_INTEGER tn, fr;
             QueryPerformanceCounter(&tn);
@@ -2695,6 +2769,7 @@ void live_run(ID3D12CommandQueue* q, std::vector<const ListRec*>& lists, bool pa
 }
 
 void live_after_submit(ID3D12CommandQueue* q, size_t si) {
+    TrailScope trailScope("after a submit");
     Live& g = g_live;
     if (g.busy || g.broken) return;
     if (g_paused.load()) {  // Sim-QVFR's Stock: no focus views (nothing handed on)
@@ -2801,6 +2876,22 @@ void live_set_first(uint32_t n) {
 
 void live_frame_begin() {
     Live& g = g_live;
+    ++g_trailFrame;
+    TrailScope trailScope("frame begin");
+    // The device removed (the GPU stopped the game's work: a fault in a replay, or anything else): said at once, with
+    // its reason, and kept in the trail. Checked every frame, waiting for a camera too.
+    if (g.d) {
+        const HRESULT rr = g.d->GetDeviceRemovedReason();
+        if (rr != S_OK && g_trail && !g_trail->removed) {
+            g_trail->removed = int32_t(rr);
+            const bool qq = g_quiet;
+            g_quiet = false;
+            L("live: frame %u: the D3D12 device was removed, reason 0x%08X (during the focus views' %s)", g.frames,
+              unsigned(rr), g.ran ? "replays" : "wait for a camera");
+            g_quiet = qq;
+        }
+        if (rr != S_OK && !g.broken) live_stop("the D3D12 device was removed");
+    }
     if (g.frames < 4 && g_log) {
         std::fprintf(g_log, "frame begin %u\n", g.frames + 1);
         std::fflush(g_log);
@@ -2810,7 +2901,6 @@ void live_frame_begin() {
     constexpr uint32_t kWindow = 216;
     constexpr double kStopCpuMs = 20.0, kStopGpuMs = 50.0;  // per frame, both eyes
     if (!g.broken && g.ran) {
-        if (g.d && g.d->GetDeviceRemovedReason() != S_OK) live_stop("the D3D12 device was removed");
         if (++g.winFrames >= kWindow) {
             const double cpu = g.winCpu / g.winFrames, gpu = g.winGpu / g.winFrames;
             if (g.windows++ < 10) {
@@ -2964,6 +3054,7 @@ uint64_t first_write(size_t si, ID3D12Resource* t, size_t* listAt = nullptr) {
 }
 
 void detect_after_submit(ID3D12CommandQueue*, size_t si) {
+    TrailScope trailScope("eye image search");
     Detect& g = g_det;
     if (!g.on) return;
     const auto& subs = submits();
@@ -3039,6 +3130,7 @@ void focus_begin(ID3D12Device* d, uint32_t eyeW, uint32_t eyeH, float zoom, floa
     g.zoom = zoom;
     g.log = logPath ? logPath : "";
     if (!g_log && logPath && (g_log = _fsopen(logPath, "w", _SH_DENYWR)) == nullptr) g_log = nullptr;
+    if (logPath) trail_open(logPath);
     L("focus: looking for the eye image (%ux%u), zoom %.2f, size share %.2f", eyeW, eyeH, zoom, scale);
     g_live.scaleSet = scale;
     g.on = true;

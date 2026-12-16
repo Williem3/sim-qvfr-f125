@@ -57,6 +57,9 @@ When the eyes finish in separate lists (F1 25), the right eye replays only the l
   free many); the reads themselves are guarded too.
   Each texture or buffer the focus views keep a copy of carries such a note too: when the game destroys it, the copy
   goes before the next frame, so a new resource the game makes at the same address gets a copy of its own size.
+- **Crash trail.** A small file next to the focus log (`.trail`, mapped into memory, so it survives a crash) names
+  the step the focus views are in and the replay's list and op; the next launch writes where the last one ended into
+  the focus log. A removed D3D12 device is logged with its reason at once, also while the focus views wait.
 - **Mod settings** (`settings.json`, the launcher's Game tab), both off by default: **mip bias** (`mip_bias`, 0 to -2,
   live): the focus views run on mirrors of the game's shader-visible sampler heaps with the bias added (samplers in
   root signatures keep theirs; the log says how many were biased). **Guard band** (`guard_percent`, 0 to 20 %, at the
