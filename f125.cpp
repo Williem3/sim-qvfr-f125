@@ -64,9 +64,20 @@ class Focus final : public sqvfr::FocusImages {
             sqvfr::qvfr_off(host_, SQVFR_QVFR_OFF_GAME_BUILD, "qvfr_off_test (a test)");
             return false;
         }
-        // The focus view covers the box (zoom 1/box); its image is box x pixel scale of the eye each way.
+        // The mod's settings (settings.json, the launcher's Game tab), both off by default: the guard band (the focus
+        // views drawn wider than the box, their middle shown; at the start only) and the mip bias (live).
+        const double guardPercent = sqvfr::setting_float(host_, "guard_percent", 0.0);
+        const float guard = guardPercent > 0 && guardPercent <= 30 ? float(1.0 + guardPercent / 100.0) : 1.0f;
+        mipBias_ = read_mip_bias();
+        f1f::focus_set_guard(guard);
+        f1f::focus_set_mip_bias(mipBias_);
+        std::snprintf(line, sizeof(line), "f125 mod: settings: guard band %.0f%%, mip bias %.2f%s", (guard - 1) * 100.0,
+                      mipBias_, guard > 1 || mipBias_ != 0 ? "" : " (both off)");
+        log(line);
+        // The focus view covers the box (zoom 1/box); its image is box x pixel scale of the eye each way (and the guard
+        // band's more round it).
         const float zoom = float(1.0 / box_);
-        const float scale = float(box_ * pixelScale);
+        const float scale = float(box_ * pixelScale) * guard;
         wchar_t tmp[MAX_PATH] = {};
         GetTempPathW(MAX_PATH, tmp);
         char logPath[MAX_PATH * 3] = {};
@@ -81,6 +92,18 @@ class Focus final : public sqvfr::FocusImages {
 
     void frame_end() override {
         f1f::focus_frame();
+        // The mip bias, live from the headset menu: read about once a second, never per draw.
+        if (++settingFrames_ >= 72) {
+            settingFrames_ = 0;
+            const float b = read_mip_bias();
+            if (b != mipBias_) {
+                mipBias_ = b;
+                f1f::focus_set_mip_bias(b);
+                char line[96];
+                std::snprintf(line, sizeof(line), "f125 mod: mip bias now %.2f", b);
+                log(line);
+            }
+        }
         // [experiment] qvfr_off_test=N (development cores): the safety stop N seconds in, to check it and its notice
         if (!saidOff_ && sqvfr::qvfr_off_test(host_, SQVFR_QVFR_OFF_TEST_RUNNING))
             f1f::focus_stop("qvfr_off_test (a test)");
@@ -130,8 +153,15 @@ class Focus final : public sqvfr::FocusImages {
 
   private:
     void log(const char* line) { host_->log(SQVFR_LOG_INFO, line); }
+    // settings.json's mip_bias: 0 (off) to -2 (sharper textures in the focus views)
+    float read_mip_bias() const {
+        const double b = sqvfr::setting_float(host_, "mip_bias", 0.0);
+        return b >= -2.0 && b <= 0.0 ? float(b) : 0.0f;
+    }
 
     const SqvfrHost* host_;
+    float mipBias_ = 0;
+    uint32_t settingFrames_ = 0;
     uint32_t eyeW_ = 0, eyeH_ = 0;
     double box_ = 0.3;
     bool hooked_ = false, saidLive_ = false, saidOff_ = false, offNotice_ = false;

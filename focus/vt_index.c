@@ -74,4 +74,6 @@ void f1f_dev_indices(F1fDevIndex* o) {
     o->CreateUnorderedAccessView = D(CreateUnorderedAccessView);
     o->CreateRenderTargetView = D(CreateRenderTargetView);
     o->CreateDepthStencilView = D(CreateDepthStencilView);
+    o->CreateSampler = D(CreateSampler);
+    o->CreateSampler2 = D(CreateSampler2);
 }

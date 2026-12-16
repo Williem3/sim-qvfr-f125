@@ -31,7 +31,17 @@ bool install_descriptor_tracking(ID3D12Device* device);
 bool cbv_at_gpu(uint64_t gpuHandle, uint32_t index, CbvEntry& out);
 uint64_t cpu_of_gpu(uint64_t gpuHandle, uint32_t index);
 
-// The mirror of a game heap (null: none, e.g. a sampler heap: used as it is).
+// The focus views' mip bias: with a bias (not 0) the replay runs on mirrors of the game's shader-visible sampler heaps
+// holding its samplers with the bias added; 0 (the default) uses the game's sampler heaps as they are. Called between
+// replays only (mirror_of and mirror_gpu follow it), on the replay's thread. Samplers in root signatures (static
+// samplers) keep their own bias.
+struct SamplerBias {
+    bool hooked = false, changed = false;
+    uint32_t heaps = 0, mirrored = 0, samplers = 0;
+};
+SamplerBias sampler_bias_apply(float bias);
+
+// The mirror of a game heap (null: none; a sampler heap's only while a mip bias is set).
 ID3D12DescriptorHeap* mirror_of(ID3D12DescriptorHeap* gameHeap);
 // A game table's GPU handle in the mirror; 0 when it isn't in a mirrored heap.
 uint64_t mirror_gpu(uint64_t gameGpu);

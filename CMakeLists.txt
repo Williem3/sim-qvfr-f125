@@ -19,7 +19,8 @@ set(F1FOCUS_SOURCES
 
 sqvfr_add_mod(f125
   SOURCES f125.cpp ${F1FOCUS_SOURCES}
-  MANIFEST ${CMAKE_CURRENT_LIST_DIR}/mod.json)
+  MANIFEST ${CMAKE_CURRENT_LIST_DIR}/mod.json
+  SETTINGS ${CMAKE_CURRENT_LIST_DIR}/settings.json)
 target_include_directories(sqvfr_mod_f125 PRIVATE ${F1FOCUS})
 target_link_libraries(sqvfr_mod_f125 PRIVATE d3d12)
 

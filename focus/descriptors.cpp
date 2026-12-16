@@ -33,6 +33,77 @@ bool g_installed = false;
 ID3D12Resource* (*g_redirect)(ID3D12Resource*) = nullptr;
 uint64_t (*g_vaRedirect)(uint64_t) = nullptr;
 void redo_mirror(size_t game, uint64_t m);
+template <class F>
+F orig(int slot);
+
+// ---- Samplers (the focus views' mip bias) ----
+// Every sampler the game writes (any sampler heap, by CPU handle) is noted. With a bias set, each shader-visible sampler
+// heap gets a mirror holding the same samplers with the bias added, and the replay runs on it; the game's samplers stay
+// as they are. With no bias (the default) no mirror is made and the replay uses the game's sampler heaps.
+struct SampRec {
+    bool two = false;  // written with CreateSampler2
+    D3D12_SAMPLER_DESC d{};
+    D3D12_SAMPLER_DESC2 d2{};
+};
+struct SampHeap {
+    ID3D12DescriptorHeap* game;  // weak
+    uint64_t cpu, gpu;
+    uint32_t count;
+    ID3D12DescriptorHeap* mirror;  // ours (held; made when a bias is first set)
+    uint64_t mcpu, mgpu;
+};
+std::unordered_map<size_t, SampRec> g_samp;
+std::vector<SampHeap> g_sampVisible;
+uint32_t g_sinc = 0;
+float g_bias = 0;          // what the mirrors hold
+bool g_sampOn = false;     // the replay uses the sampler mirrors
+bool g_sampHooks = false;  // CreateSampler is hooked
+float clamp_bias(float b) {
+    return b < -16.0f ? -16.0f : (b > 15.99f ? 15.99f : b);
+}
+// The sampler mirror's CPU handle for a game CPU handle in a visible sampler heap; 0: none, or no bias. (g_mutex held)
+uint64_t samp_mirror_cpu_locked(uint64_t cpu) {
+    if (!g_sampOn) return 0;
+    for (const SampHeap& h : g_sampVisible)
+        if (h.mirror && cpu >= h.cpu && cpu < h.cpu + uint64_t(h.count) * g_sinc) return h.mcpu + (cpu - h.cpu);
+    return 0;
+}
+void write_samp(uint64_t cpu, const SampRec& r, float bias) {
+    const D3D12_CPU_DESCRIPTOR_HANDLE h{static_cast<SIZE_T>(cpu)};
+    if (r.two) {
+        D3D12_SAMPLER_DESC2 d = r.d2;
+        d.MipLODBias = clamp_bias(d.MipLODBias + bias);
+        orig<void(STDMETHODCALLTYPE*)(ID3D12Device*, const D3D12_SAMPLER_DESC2*, D3D12_CPU_DESCRIPTOR_HANDLE)>(
+            g_dv.CreateSampler2)(g_device, &d, h);
+    } else {
+        D3D12_SAMPLER_DESC d = r.d;
+        d.MipLODBias = clamp_bias(d.MipLODBias + bias);
+        orig<void(STDMETHODCALLTYPE*)(ID3D12Device*, const D3D12_SAMPLER_DESC*, D3D12_CPU_DESCRIPTOR_HANDLE)>(
+            g_dv.CreateSampler)(g_device, &d, h);
+    }
+}
+// One heap's mirror filled from the noted samplers. (g_mutex held)
+uint32_t fill_samp_mirror_locked(const SampHeap& h, float bias) {
+    uint32_t n = 0;
+    for (const auto& e : g_samp)
+        if (e.first >= h.cpu && e.first < h.cpu + uint64_t(h.count) * g_sinc) {
+            write_samp(h.mcpu + (e.first - h.cpu), e.second, bias);
+            ++n;
+        }
+    return n;
+}
+bool make_samp_mirror_locked(SampHeap& h) {
+    if (h.mirror) return true;
+    D3D12_DESCRIPTOR_HEAP_DESC md{D3D12_DESCRIPTOR_HEAP_TYPE_SAMPLER, h.count,
+                                  D3D12_DESCRIPTOR_HEAP_FLAG_SHADER_VISIBLE, 0};
+    ID3D12DescriptorHeap* m = nullptr;
+    using F = HRESULT(STDMETHODCALLTYPE*)(ID3D12Device*, const D3D12_DESCRIPTOR_HEAP_DESC*, REFIID, void**);
+    if (FAILED(orig<F>(g_dv.CreateDescriptorHeap)(g_device, &md, IID_PPV_ARGS(&m))) || !m) return false;
+    h.mirror = m;
+    h.mcpu = m->GetCPUDescriptorHandleForHeapStart().ptr;
+    h.mgpu = m->GetGPUDescriptorHandleForHeapStart().ptr;
+    return true;
+}
 
 template <class F>
 F orig(int slot) {
@@ -68,8 +139,94 @@ HRESULT STDMETHODCALLTYPE hHeap(ID3D12Device* d, const D3D12_DESCRIPTOR_HEAP_DES
                                  m ? m->GetGPUDescriptorHandleForHeapStart().ptr : 0});
             h->Release();
         }
+    } else if (SUCCEEDED(hr) && desc && ppv && *ppv && desc->Type == D3D12_DESCRIPTOR_HEAP_TYPE_SAMPLER &&
+               (desc->Flags & D3D12_DESCRIPTOR_HEAP_FLAG_SHADER_VISIBLE)) {
+        ID3D12DescriptorHeap* h = nullptr;
+        if (SUCCEEDED(static_cast<IUnknown*>(*ppv)->QueryInterface(IID_PPV_ARGS(&h))) && h) {
+            std::lock_guard<std::mutex> lock(g_mutex);
+            g_sampVisible.push_back({h, h->GetCPUDescriptorHandleForHeapStart().ptr,
+                                     h->GetGPUDescriptorHandleForHeapStart().ptr, desc->NumDescriptors, nullptr, 0, 0});
+            if (g_sampOn) make_samp_mirror_locked(g_sampVisible.back());  // a bias is set: mirrored from the start
+            h->Release();
+        }
     }
     return hr;
+}
+
+void STDMETHODCALLTYPE hSampler(ID3D12Device* d, const D3D12_SAMPLER_DESC* desc, D3D12_CPU_DESCRIPTOR_HANDLE h) {
+    uint64_t m = 0;
+    SampRec r;
+    float bias = 0;
+    {
+        std::lock_guard<std::mutex> lock(g_mutex);
+        if (desc) {
+            r.d = *desc;
+            g_samp[h.ptr] = r;
+            m = samp_mirror_cpu_locked(h.ptr);
+            bias = g_bias;
+        } else {
+            g_samp.erase(h.ptr);
+        }
+    }
+    orig<void(STDMETHODCALLTYPE*)(ID3D12Device*, const D3D12_SAMPLER_DESC*, D3D12_CPU_DESCRIPTOR_HANDLE)>(
+        g_dv.CreateSampler)(d, desc, h);
+    if (m) write_samp(m, r, bias);
+}
+void STDMETHODCALLTYPE hSampler2(ID3D12Device* d, const D3D12_SAMPLER_DESC2* desc, D3D12_CPU_DESCRIPTOR_HANDLE h) {
+    uint64_t m = 0;
+    SampRec r;
+    float bias = 0;
+    {
+        std::lock_guard<std::mutex> lock(g_mutex);
+        if (desc) {
+            r.two = true;
+            r.d2 = *desc;
+            g_samp[h.ptr] = r;
+            m = samp_mirror_cpu_locked(h.ptr);
+            bias = g_bias;
+        } else {
+            g_samp.erase(h.ptr);
+        }
+    }
+    orig<void(STDMETHODCALLTYPE*)(ID3D12Device*, const D3D12_SAMPLER_DESC2*, D3D12_CPU_DESCRIPTOR_HANDLE)>(
+        g_dv.CreateSampler2)(d, desc, h);
+    if (m) write_samp(m, r, bias);
+}
+// Sampler copies: the notes follow, and a mirrored destination gets the biased sampler (or a plain copy of one not
+// noted). `pairs`: (destination, source) CPU handles. (g_mutex held for the notes only)
+struct SampCopy {
+    uint64_t m;
+    size_t src;
+    bool known;
+    SampRec r;
+};
+void samp_note_copies(const std::vector<std::pair<size_t, size_t>>& pairs, std::vector<SampCopy>& out, float& bias) {
+    std::lock_guard<std::mutex> lock(g_mutex);
+    bias = g_bias;
+    for (const auto& p : pairs) {
+        auto it = g_samp.find(p.second);
+        SampRec r;
+        const bool known = it != g_samp.end();
+        if (known) {
+            r = it->second;
+            g_samp[p.first] = r;
+        } else {
+            g_samp.erase(p.first);
+        }
+        const uint64_t m = samp_mirror_cpu_locked(p.first);
+        if (m) out.push_back({m, p.second, known, r});
+    }
+}
+void samp_write_copies(ID3D12Device* d, const std::vector<SampCopy>& cs, float bias) {
+    using F = void(STDMETHODCALLTYPE*)(ID3D12Device*, UINT, D3D12_CPU_DESCRIPTOR_HANDLE, D3D12_CPU_DESCRIPTOR_HANDLE,
+                                       D3D12_DESCRIPTOR_HEAP_TYPE);
+    for (const SampCopy& c : cs) {
+        if (c.known)
+            write_samp(c.m, c.r, bias);
+        else
+            orig<F>(g_dv.CopyDescriptorsSimple)(d, 1, D3D12_CPU_DESCRIPTOR_HANDLE{static_cast<SIZE_T>(c.m)},
+                                                D3D12_CPU_DESCRIPTOR_HANDLE{c.src}, D3D12_DESCRIPTOR_HEAP_TYPE_SAMPLER);
+    }
 }
 
 void STDMETHODCALLTYPE hCbv(ID3D12Device* d, const D3D12_CONSTANT_BUFFER_VIEW_DESC* desc,
@@ -182,6 +339,17 @@ void STDMETHODCALLTYPE hCopySimple(ID3D12Device* d, UINT n, D3D12_CPU_DESCRIPTOR
                                    D3D12_CPU_DESCRIPTOR_HANDLE src, D3D12_DESCRIPTOR_HEAP_TYPE t) {
     using F = void(STDMETHODCALLTYPE*)(ID3D12Device*, UINT, D3D12_CPU_DESCRIPTOR_HANDLE, D3D12_CPU_DESCRIPTOR_HANDLE,
                                        D3D12_DESCRIPTOR_HEAP_TYPE);
+    if (t == D3D12_DESCRIPTOR_HEAP_TYPE_SAMPLER) {
+        std::vector<std::pair<size_t, size_t>> pairs;
+        pairs.reserve(n);
+        for (UINT i = 0; i < n; ++i) pairs.emplace_back(dst.ptr + size_t(i) * g_sinc, src.ptr + size_t(i) * g_sinc);
+        std::vector<SampCopy> cs;
+        float bias = 0;
+        samp_note_copies(pairs, cs, bias);
+        orig<F>(g_dv.CopyDescriptorsSimple)(d, n, dst, src, t);
+        samp_write_copies(d, cs, bias);
+        return;
+    }
     uint64_t m = 0;
     {
         std::lock_guard<std::mutex> lock(g_mutex);
@@ -202,6 +370,32 @@ void STDMETHODCALLTYPE hCopy(ID3D12Device* d, UINT nd, const D3D12_CPU_DESCRIPTO
                              const D3D12_CPU_DESCRIPTOR_HANDLE* ss, const UINT* ssz, D3D12_DESCRIPTOR_HEAP_TYPE t) {
     using F = void(STDMETHODCALLTYPE*)(ID3D12Device*, UINT, const D3D12_CPU_DESCRIPTOR_HANDLE*, const UINT*, UINT,
                                        const D3D12_CPU_DESCRIPTOR_HANDLE*, const UINT*, D3D12_DESCRIPTOR_HEAP_TYPE);
+    if (t == D3D12_DESCRIPTOR_HEAP_TYPE_SAMPLER) {
+        std::vector<std::pair<size_t, size_t>> pairs;
+        UINT di = 0, dk = 0, si = 0, sk = 0;
+        while (di < nd && si < ns) {
+            const UINT dn = dsz ? dsz[di] : 1, sn = ssz ? ssz[si] : 1;
+            if (dk >= dn) {
+                ++di;
+                dk = 0;
+                continue;
+            }
+            if (sk >= sn) {
+                ++si;
+                sk = 0;
+                continue;
+            }
+            pairs.emplace_back(ds[di].ptr + size_t(dk) * g_sinc, ss[si].ptr + size_t(sk) * g_sinc);
+            ++dk;
+            ++sk;
+        }
+        std::vector<SampCopy> cs;
+        float bias = 0;
+        samp_note_copies(pairs, cs, bias);
+        orig<F>(g_dv.CopyDescriptors)(d, nd, ds, dsz, ns, ss, ssz, t);
+        samp_write_copies(d, cs, bias);
+        return;
+    }
     std::vector<D3D12_CPU_DESCRIPTOR_HANDLE> mirrored;
     bool any = false;
     if (t == D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV) {
@@ -267,7 +461,41 @@ bool install_descriptor_tracking(ID3D12Device* device) {
                   patch_slot(vt, g_dv.CreateDepthStencilView, (void*)hDsv) &&
                   patch_slot(vt, g_dv.CopyDescriptors, (void*)hCopy) &&
                   patch_slot(vt, g_dv.CopyDescriptorsSimple, (void*)hCopySimple);
+    // Samplers (the mip bias): not needed for the focus views themselves, so a failure leaves them out only.
+    if (g_installed) {
+        g_sinc = device->GetDescriptorHandleIncrementSize(D3D12_DESCRIPTOR_HEAP_TYPE_SAMPLER);
+        g_sampHooks = patch_slot(vt, g_dv.CreateSampler, (void*)hSampler);
+        ID3D12Device11* d11 = nullptr;
+        if (g_sampHooks && SUCCEEDED(device->QueryInterface(IID_PPV_ARGS(&d11))) && d11) {
+            d11->Release();
+            patch_slot(vt, g_dv.CreateSampler2, (void*)hSampler2);
+        }
+    }
     return g_installed;
+}
+
+SamplerBias sampler_bias_apply(float bias) {
+    SamplerBias out;
+    std::lock_guard<std::mutex> lock(g_mutex);
+    out.hooked = g_sampHooks;
+    out.heaps = uint32_t(g_sampVisible.size());
+    if (!g_sampHooks) bias = 0;
+    const bool on = bias != 0.0f;
+    if (on == g_sampOn && bias == g_bias) return out;
+    out.changed = true;
+    if (!on) {
+        g_sampOn = false;
+        g_bias = 0;
+        return out;
+    }
+    for (SampHeap& h : g_sampVisible) {
+        if (!make_samp_mirror_locked(h)) continue;
+        ++out.mirrored;
+        out.samplers += fill_samp_mirror_locked(h, bias);
+    }
+    g_bias = bias;
+    g_sampOn = true;
+    return out;
 }
 
 uint64_t cpu_of_gpu(uint64_t gpu, uint32_t index) {
@@ -292,6 +520,9 @@ ID3D12DescriptorHeap* mirror_of(ID3D12DescriptorHeap* game) {
     std::lock_guard<std::mutex> lock(g_mutex);
     for (const VisibleHeap& h : g_visible)
         if (h.game == game) return h.mirror;
+    if (g_sampOn)
+        for (const SampHeap& h : g_sampVisible)
+            if (h.game == game) return h.mirror;
     return nullptr;
 }
 
@@ -299,6 +530,9 @@ uint64_t mirror_gpu(uint64_t gpu) {
     std::lock_guard<std::mutex> lock(g_mutex);
     for (const VisibleHeap& h : g_visible)
         if (gpu >= h.gpu && gpu < h.gpu + uint64_t(h.count) * g_inc) return h.mgpu + (gpu - h.gpu);
+    if (g_sampOn)
+        for (const SampHeap& h : g_sampVisible)
+            if (h.mirror && gpu >= h.gpu && gpu < h.gpu + uint64_t(h.count) * g_sinc) return h.mgpu + (gpu - h.gpu);
     return 0;
 }
 

@@ -1886,6 +1886,11 @@ struct Live {
     bool fixPending[kRing] = {};
     float fixTan[kRing][2] = {};
     bool camOk[2] = {};
+    // The guard band (the mod's guard_percent, at the start): the focus views drawn this much wider and higher than the
+    // box, at the same pixel density, and their middle (the box) handed on: effects that break at an image's edge stay
+    // outside what is shown. 1: none.
+    float guard = 1;
+    float zr = 0, zrY = 0;               // this run's zoom as drawn (the box's zoom over the guard)
     bool leftSkipped = false;            // this frame's left eye ran without a camera: not replayed
     bool camGate = false;                // the last run waited for a camera (logged when it changes)
     float zoomUsed = 0, zoomUsedY = 0;   // the zoom the focus image was last drawn with (under gazeMutex)
@@ -2018,6 +2023,7 @@ std::atomic<bool> g_aimValid{false};
 std::atomic<double> g_fixM{0};
 // Live settings from Sim-QVFR's headset menu: the focus box's zoom (0: none pending), Stock (no focus views).
 std::atomic<float> g_zoomNext{0}, g_zoomNextY{0};
+std::atomic<float> g_mipBias{0};  // the focus views' sampler mip bias (0: the game's samplers as they are)
 std::atomic<bool> g_paused{false};
 
 // The game's scene depth for the left eye: of the depth targets the size of the eye image, the one bound most often.
@@ -2095,8 +2101,8 @@ void fix_record(Live& g, int slot) {
         tx = g.cx / a.xs, ty = g.cy / a.ys;
     }
     // the focus view's NDC of that direction: narrowed round the box's centre (gaze + forward axis)
-    const float fx = g.zoom * (a.xs * tx - g.cx), fy = g.zoomY * (a.ys * ty - g.cy);
-    if (std::fabs(fx) > 0.98f || std::fabs(fy) > 0.98f) return;  // outside the left focus view
+    const float fx = g.zr * (a.xs * tx - g.cx), fy = g.zrY * (a.ys * ty - g.cy);  // in the image as drawn
+    if (std::fabs(fx) > 0.98f || std::fabs(fy) > 0.98f) return;                   // outside the left focus view
     const int W = int(rd.Width), H = int(rd.Height);
     const int px = int((fx + 1) * 0.5f * W), py = int((1 - fy) * 0.5f * H);
     const int step = (std::max)(2, W / 150);
@@ -2307,13 +2313,33 @@ void live_run(ID3D12CommandQueue* q, std::vector<const ListRec*>& lists, bool pa
         if (zoomNext > 0) g.zoom = zoomNext;
         if (zoomNextY > 0) g.zoomY = zoomNextY;
         if (g.zoomY <= 0) g.zoomY = g.zoom;
-        g_zoomY = g.zoomY;
+        // drawn wider by the guard band (the box is the middle of the image)
+        g.zr = g.guard > 1.0f ? g.zoom / g.guard : g.zoom;
+        g.zrY = g.guard > 1.0f ? g.zoomY / g.guard : g.zoomY;
+        g_zoomY = g.zrY;
         g.cx = g.gaze[g.eye][0];
         g.cy = g.gaze[g.eye][1];
     }
+    // the mip bias (the mod's mip_bias, live): applied between replays only
+    {
+        const SamplerBias sb = sampler_bias_apply(g_mipBias.load());
+        if (sb.changed) {
+            const bool qq = g_quiet;
+            g_quiet = false;
+            if (!sb.hooked)
+                L("live: mip bias: the samplers aren't hooked; no bias");
+            else if (g_mipBias.load() == 0.0f)
+                L("live: mip bias off: the game's samplers as they are");
+            else
+                L("live: mip bias %.2f: %u of %u sampler heaps mirrored, %u samplers biased%s", g_mipBias.load(),
+                  sb.mirrored, sb.heaps, sb.samplers,
+                  sb.heaps ? "" : " (the game has no sampler heap: its samplers are in its root signatures, unbiased)");
+            g_quiet = qq;
+        }
+    }
     g_camHits = 0;
-    remap_descriptors(c, g.eye, g.zoom, g.cx, g.cy, g.cam[slot], g.camMap[slot], g.camSize, true, g.scanNext);
-    g.camOk[g.eye] = g_camHits > 0 || g.zoom == 1.0f;
+    remap_descriptors(c, g.eye, g.zr, g.cx, g.cy, g.cam[slot], g.camMap[slot], g.camSize, true, g.scanNext);
+    g.camOk[g.eye] = g_camHits > 0 || g.zr == 1.0f;
     g.scanNext = false;
     step("remapped");
     // No camera (a loading screen, a menu): nothing replayed, the game's eyes go on as they are. The right eye's own
@@ -2406,6 +2432,12 @@ void live_run(ID3D12CommandQueue* q, std::vector<const ListRec*>& lists, bool pa
         if (it != c.shadows.end() && !it->second.buffer) {
             Shadow& s = it->second;
             const D3D12_RESOURCE_DESC sd = s.res->GetDesc();
+            // the guard band: the image's middle, the box's share of it, is what is handed on
+            const bool guarded = g.guard > 1.0f;
+            const UINT cw = guarded ? UINT(std::lround(double(sd.Width) / g.guard)) : UINT(sd.Width),
+                       ch = guarded ? UINT(std::lround(double(sd.Height) / g.guard)) : UINT(sd.Height);
+            const D3D12_BOX crop{(UINT(sd.Width) - cw) / 2,      (sd.Height - ch) / 2,      0,
+                                 (UINT(sd.Width) - cw) / 2 + cw, (sd.Height - ch) / 2 + ch, 1};
             D3D12_RESOURCE_BARRIER b{};
             b.Type = D3D12_RESOURCE_BARRIER_TYPE_TRANSITION;
             b.Transition.Subresource = D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES;
@@ -2413,8 +2445,8 @@ void live_run(ID3D12CommandQueue* q, std::vector<const ListRec*>& lists, bool pa
                 D3D12_HEAP_PROPERTIES hp{D3D12_HEAP_TYPE_DEFAULT};
                 D3D12_RESOURCE_DESC od{};
                 od.Dimension = D3D12_RESOURCE_DIMENSION_TEXTURE2D;
-                od.Width = sd.Width * 2;
-                od.Height = sd.Height;
+                od.Width = uint64_t(cw) * 2;
+                od.Height = ch;
                 od.DepthOrArraySize = 1;
                 od.MipLevels = 1;
                 // The runtime's layer copies the eye image into an sRGB swapchain as it is: its values are sRGB-coded, so the
@@ -2427,8 +2459,9 @@ void live_run(ID3D12CommandQueue* q, std::vector<const ListRec*>& lists, bool pa
                                                         nullptr, IID_PPV_ARGS(&g.out))))
                     g.out = nullptr;
                 g_quiet = false;
-                L("live: focus image %llux%u, format %u%s", (unsigned long long)od.Width, od.Height,
-                  unsigned(od.Format), g.out ? "" : " (could not be made)");
+                L("live: focus image %llux%u, format %u%s%s", (unsigned long long)od.Width, od.Height,
+                  unsigned(od.Format), g.out ? "" : " (could not be made)",
+                  guarded ? " (the middle of the views as drawn: guard band)" : "");
                 g_quiet = true;
             } else {
                 b.Transition.pResource = g.out;
@@ -2442,8 +2475,9 @@ void live_run(ID3D12CommandQueue* q, std::vector<const ListRec*>& lists, bool pa
                 D3D12_TEXTURE_COPY_LOCATION dst{g.out, D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX},
                     src{s.res, D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX};
                 dst.SubresourceIndex = src.SubresourceIndex = 0;
-                if (g.eye == 0) g.l->CopyTextureRegion(&dst, 0, 0, 0, &src, nullptr);
-                if (g.eye == 1 || !g.rightRan) g.l->CopyTextureRegion(&dst, UINT(sd.Width), 0, 0, &src, nullptr);
+                const D3D12_BOX* from = guarded ? &crop : nullptr;
+                if (g.eye == 0) g.l->CopyTextureRegion(&dst, 0, 0, 0, &src, from);
+                if (g.eye == 1 || !g.rightRan) g.l->CopyTextureRegion(&dst, cw, 0, 0, &src, from);
                 b.Transition.pResource = g.out;
                 b.Transition.StateBefore = D3D12_RESOURCE_STATE_COPY_DEST;
                 b.Transition.StateAfter = D3D12_RESOURCE_STATE_ALL_SHADER_RESOURCE;
@@ -2934,6 +2968,14 @@ void focus_set_zoom(float zoom, float zoomY) {
 
 void focus_pause(bool on) {
     g_paused = on;
+}
+
+void focus_set_guard(float guard) {
+    g_live.guard = guard > 1.0f && guard <= 1.5f ? guard : 1.0f;
+}
+
+void focus_set_mip_bias(float bias) {
+    g_mipBias = bias >= -4.0f && bias <= 0.0f ? bias : 0.0f;
 }
 
 void focus_box_used(double& box, double& boxY) {

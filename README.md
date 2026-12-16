@@ -49,6 +49,14 @@ When the eyes finish in separate lists (F1 25), the right eye replays only the l
   views' pixel density (`set_size`) and the periphery's size apply at the next launch. A frame whose camera was not
   found (a menu, a loading screen) hands on no focus image. A stop shows the core's notice (`take_off_notice`); the eye
   images not found in 1800 frames stops them too. `[experiment] qvfr_off_test` works as the SDK describes.
+- **Waits for the track.** Nothing is replayed until the game's camera is found (a loading screen or a menu has none);
+  the game's eyes go out as they are until then. A fault in the replay stops the focus views for that launch instead
+  of the game, naming the list, the op and the module in the log; a replay still running after 1 s writes where it is.
+- **Mod settings** (`settings.json`, the launcher's Game tab), both off by default: **mip bias** (`mip_bias`, 0 to -2,
+  live): the focus views run on mirrors of the game's shader-visible sampler heaps with the bias added (samplers in
+  root signatures keep theirs; the log says how many were biased). **Guard band** (`guard_percent`, 0 to 20 %, at the
+  next launch): the focus views are drawn that much wider and higher at the same pixel density and their middle is
+  handed on, so screen-space effects that break at an image's edge stay outside the box.
 - **Constant blocks** are read straight from CPU-visible memory (streaming loads), so the CPU never waits on the GPU.
 - **Tested** in the headset with a small D3D12/OpenVR test program (both eyes, gaze, focus sizes from 0.14x to 1.16x of
   the eye) and against a PIX capture of an F1 25 frame offline. In F1 25 itself, with the signed 2.0.4-f125test1 core

@@ -39,5 +39,10 @@ void focus_set_zoom(float zoom, float zoomY);
 void focus_pause(bool on);
 // The focus box's half extent the focus image was drawn with.
 void focus_box_used(double& box, double& boxY);
+// Before focus_begin: the guard band (1: none; 1.1: the views drawn 10% wider and higher than the box, their middle
+// handed on). focus_begin's `scale` is then the guard's larger image (scale x guard).
+void focus_set_guard(float guard);
+// Live: the focus views' sampler mip bias (0: the game's samplers as they are; below 0: sharper textures).
+void focus_set_mip_bias(float bias);
 
 }  // namespace f1f

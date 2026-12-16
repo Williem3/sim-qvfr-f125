@@ -30,7 +30,7 @@ typedef struct F1fDevIndex {
         CreatePlacedResource1, CreateCommittedResource3, CreatePlacedResource2, CreateGraphicsPipelineState,
         CreateComputePipelineState, CreateDescriptorHeap, CreateConstantBufferView, CopyDescriptors,
         CopyDescriptorsSimple, CreateShaderResourceView, CreateUnorderedAccessView, CreateRenderTargetView,
-        CreateDepthStencilView;
+        CreateDepthStencilView, CreateSampler, CreateSampler2;
 } F1fDevIndex;
 void f1f_dev_indices(F1fDevIndex* out);
 #ifdef __cplusplus
