@@ -52,6 +52,11 @@ When the eyes finish in separate lists (F1 25), the right eye replays only the l
 - **Waits for the track.** Nothing is replayed until the game's camera is found (a loading screen or a menu has none);
   the game's eyes go out as they are until then. A fault in the replay stops the focus views for that launch instead
   of the game, naming the list, the op and the module in the log; a replay still running after 1 s writes where it is.
+- **Freed buffers.** Each buffer the game makes carries a small note of ours (D3D12 private data) that drops it from
+  the address lookup when the game destroys it, so the camera search never reads a buffer that is gone (loading screens
+  free many); the reads themselves are guarded too.
+  Each texture or buffer the focus views keep a copy of carries such a note too: when the game destroys it, the copy
+  goes before the next frame, so a new resource the game makes at the same address gets a copy of its own size.
 - **Mod settings** (`settings.json`, the launcher's Game tab), both off by default: **mip bias** (`mip_bias`, 0 to -2,
   live): the focus views run on mirrors of the game's shader-visible sampler heaps with the bias added (samplers in
   root signatures keep theirs; the log says how many were biased). **Guard band** (`guard_percent`, 0 to 20 %, at the

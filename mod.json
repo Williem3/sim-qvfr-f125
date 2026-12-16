@@ -4,7 +4,7 @@
   "name": "F1 25 focus views",
   "description": "Quad views for F1 25: the focus views are drawn by replaying the game's own command lists with the camera narrowed to the focus box. D3D12 API hooks only.",
   "author": "Sele81",
-  "version": "0.2.2",
+  "version": "0.2.3",
   "source": "https://github.com/Sele81/sim-qvfr-f125",
   "license": "MIT",
   "dll": "sim-qvfr-f125.dll",

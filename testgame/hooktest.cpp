@@ -3,6 +3,7 @@
 #include <windows.h>
 #include <d3d12.h>
 #include <cstdio>
+#include "buffers.h"
 #include "descriptors.h"
 #include "focus_mod.h"
 int main() {
@@ -31,6 +32,37 @@ int main() {
                                                       nullptr, IID_PPV_ARGS(&r)))
                     ? "ok"
                     : "FAILED");
+
+    // Buffers: a noted buffer is found by its address while it lives, and its note goes when the game destroys it
+    // (committed, and placed in a heap the game then destroys too).
+    bool bufOk = r != nullptr;
+    if (r) {
+        const UINT64 va = r->GetGPUVirtualAddress();
+        f1f::BufferAt at;
+        if (!f1f::find_buffer(va + 16, at) || at.resource != r || at.offset != 16) bufOk = false;
+        r->Release();
+        r = nullptr;
+        if (f1f::find_buffer(va + 16, at) && at.resource && !at.viaHeap) bufOk = false;
+    }
+    {
+        D3D12_HEAP_DESC hd{65536 * 4, {D3D12_HEAP_TYPE_UPLOAD}, 0, D3D12_HEAP_FLAG_ALLOW_ONLY_BUFFERS};
+        ID3D12Heap* heap = nullptr;
+        ID3D12Resource* pr = nullptr;
+        if (SUCCEEDED(d2->CreateHeap(&hd, IID_PPV_ARGS(&heap))) && heap &&
+            SUCCEEDED(d2->CreatePlacedResource(heap, 65536, &rd, D3D12_RESOURCE_STATE_GENERIC_READ, nullptr,
+                                               IID_PPV_ARGS(&pr))) &&
+            pr) {
+            const UINT64 va = pr->GetGPUVirtualAddress();
+            f1f::BufferAt at;
+            if (!f1f::find_buffer(va, at) || at.resource != pr) bufOk = false;
+            pr->Release();
+            heap->Release();  // the placed buffer and its heap gone: neither may be handed out
+            if (f1f::find_buffer(va, at) || f1f::find_buffer(va - 65536, at)) bufOk = false;
+        } else {
+            bufOk = false;
+        }
+    }
+    std::printf("buffers: notes dropped as the game destroys them: %s\n", bufOk ? "ok" : "FAILED");
 
     // Samplers: a game's visible sampler heap and a staging one, samplers written and copied into the visible one.
     bool sampOk = true;
@@ -124,5 +156,5 @@ int main() {
         q->Release();
         std::printf("debug layer errors: %llu\n", (unsigned long long)bad);
     }
-    return ok && sampOk && bad == 0 ? 0 : 1;
+    return ok && bufOk && sampOk && bad == 0 ? 0 : 1;
 }

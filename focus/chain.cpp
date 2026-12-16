@@ -9,6 +9,7 @@
 #include <smmintrin.h>
 
 #include <d3d12.h>
+#include <share.h>
 
 #include <algorithm>
 #include <cmath>
@@ -304,6 +305,53 @@ uint32_t plane_count(ID3D12Device* d, DXGI_FORMAT f) {
     return 1;
 }
 
+// A game resource the focus views copied carries a small object of ours as D3D12 private data: D3D12 releases it as the
+// game destroys the resource, and the pointer is queued. The next run drops that copy before it looks at the frame, so
+// a new resource the game makes at the same address never gets the old one's copy (of another size or format).
+// {A3E81C52-47D0-4B9E-8F21-6C0B2D9E7A14}
+const GUID kShadowTagGuid = {0xa3e81c52, 0x47d0, 0x4b9e, {0x8f, 0x21, 0x6c, 0x0b, 0x2d, 0x9e, 0x7a, 0x14}};
+std::mutex g_freedMutex;
+std::vector<ID3D12Resource*> g_freed;
+struct FreedTag final : IUnknown {
+    std::atomic<ULONG> refs{1};
+    ID3D12Resource* res = nullptr;  // weak: only its address is kept
+    HRESULT STDMETHODCALLTYPE QueryInterface(REFIID riid, void** ppv) override {
+        if (!ppv) return E_POINTER;
+        if (riid == __uuidof(IUnknown)) {
+            *ppv = static_cast<IUnknown*>(this);
+            AddRef();
+            return S_OK;
+        }
+        *ppv = nullptr;
+        return E_NOINTERFACE;
+    }
+    ULONG STDMETHODCALLTYPE AddRef() override { return ++refs; }
+    ULONG STDMETHODCALLTYPE Release() override {
+        const ULONG n = --refs;
+        if (n == 0) {
+            {
+                std::lock_guard<std::mutex> lk(g_freedMutex);
+                g_freed.push_back(res);
+            }
+            delete this;
+        }
+        return n;
+    }
+};
+void tag_freed(ID3D12Resource* r) {
+    if (!r) return;
+    IUnknown* had = nullptr;
+    UINT size = sizeof(had);
+    if (SUCCEEDED(r->GetPrivateData(kShadowTagGuid, &size, &had)) && had) {
+        had->Release();  // GetPrivateData added a reference
+        return;          // tagged already
+    }
+    FreedTag* t = new FreedTag;
+    t->res = r;
+    r->SetPrivateDataInterface(kShadowTagGuid, t);  // holds it until the resource is destroyed
+    t->Release();
+}
+
 void want(Chain& c, ID3D12Resource* r, const char* why, std::map<std::string, uint32_t>& reasons) {
     if (!r || c.shadows.count(r)) return;
     {
@@ -324,6 +372,7 @@ void want(Chain& c, ID3D12Resource* r, const char* why, std::map<std::string, ui
     }
     c.shadows[r] = s;
     c.firstList[r] = c.curList;
+    tag_freed(r);
     ++reasons[why];
 }
 
@@ -603,6 +652,32 @@ void wc_copy(uint8_t* dst, const uint8_t* src, size_t n) {
     if (i < n) std::memcpy(dst + i, src + i, n - i);
 }
 
+// A game buffer mapped and read with a net: a buffer that went away under us (its note is dropped as it is destroyed,
+// but a destruction on another thread can still race the read) is skipped, not the game's crash.
+std::atomic<uint32_t> g_readFaults{0};
+bool safe_map(ID3D12Resource* r, uint8_t** p) {
+    __try {
+        return SUCCEEDED(r->Map(0, nullptr, reinterpret_cast<void**>(p))) && *p;
+    } __except (GetExceptionCode() == EXCEPTION_ACCESS_VIOLATION || GetExceptionCode() == EXCEPTION_IN_PAGE_ERROR
+                    ? EXCEPTION_EXECUTE_HANDLER
+                    : EXCEPTION_CONTINUE_SEARCH) {
+        ++g_readFaults;
+        *p = nullptr;
+        return false;
+    }
+}
+bool safe_copy(uint8_t* dst, const uint8_t* src, size_t n) {
+    __try {
+        wc_copy(dst, src, n);
+        return true;
+    } __except (GetExceptionCode() == EXCEPTION_ACCESS_VIOLATION || GetExceptionCode() == EXCEPTION_IN_PAGE_ERROR
+                    ? EXCEPTION_EXECUTE_HANDLER
+                    : EXCEPTION_CONTINUE_SEARCH) {
+        ++g_readFaults;
+        return false;
+    }
+}
+
 // Many constant blocks at once: CPU-visible memory read straight by the CPU (no wait on the GPU, which is busy with
 // the game's frame), the rest by GPU copies in one submit.
 bool read_many(ID3D12Device* d, const std::vector<std::pair<uint64_t, uint32_t>>& want,
@@ -627,7 +702,7 @@ bool read_many(ID3D12Device* d, const std::vector<std::pair<uint64_t, uint32_t>>
         auto it = maps.m.find(r);
         if (it != maps.m.end()) return it->second;
         uint8_t* p = nullptr;
-        if (FAILED(r->Map(0, nullptr, reinterpret_cast<void**>(&p)))) p = nullptr;
+        if (!safe_map(r, &p)) p = nullptr;
         maps.m[r] = p;
         return p;
     };
@@ -638,7 +713,7 @@ bool read_many(ID3D12Device* d, const std::vector<std::pair<uint64_t, uint32_t>>
             uint8_t* p = mapped(b.resource);
             if (p) {
                 out[i].resize(want[i].second);
-                wc_copy(out[i].data(), p + b.offset, want[i].second);
+                if (!safe_copy(out[i].data(), p + b.offset, want[i].second)) out[i].clear();
                 continue;
             }
         }
@@ -763,7 +838,9 @@ void remap_descriptors(Chain& c, uint32_t eye, float zoom, float cx, float cy, I
         std::vector<std::pair<uint64_t, uint32_t>> want;
         for (const auto& k : cand) want.push_back({k.first, 64u});
         std::vector<std::vector<uint8_t>> got;
+        mark("camera blocks to read", want.size(), 0);
         read_many(c.d, want, got);
+        mark("camera blocks read (read faults so far)", want.size(), g_readFaults.load());
         for (size_t i = 0; i < want.size(); ++i) {
             if (got[i].size() < 64) continue;
             const int m = camera_match(reinterpret_cast<const float*>(got[i].data()));
@@ -790,7 +867,9 @@ void remap_descriptors(Chain& c, uint32_t eye, float zoom, float cx, float cy, I
                     want.push_back({va, 64u});
                 }
         std::vector<std::vector<uint8_t>> got;
+        mark("object blocks to read", want.size(), 0);
         if (!want.empty()) read_many(c.d, want, got);
+        mark("object blocks read (read faults so far)", want.size(), g_readFaults.load());
         for (size_t i = 0; i < want.size() && i < got.size(); ++i) {
             if (got[i].size() < 64) continue;
             float m[16];
@@ -2015,6 +2094,57 @@ void wait_value(Live& g, uint64_t v) {
     CloseHandle(ev);
 }
 
+// Before a run: the copies of resources the game destroyed since the last one go (see FreedTag). Our earlier runs are
+// waited for first; the RTV/DSV caches (keyed by the game's resource) start again, as do the views mirrored.
+// False: the focus views stopped (the game destroyed an eye image).
+bool drop_freed(Live& g) {
+    std::vector<ID3D12Resource*> fr;
+    {
+        std::lock_guard<std::mutex> lk(g_freedMutex);
+        fr.swap(g_freed);
+    }
+    if (fr.empty()) return true;
+    Chain& c = g.c;
+    for (ID3D12Resource* p : fr)
+        if (p == g.eyeTex || (g.eyeTex2 && p == g.eyeTex2)) {
+            live_stop("the game destroyed an eye image it drew into (a new session or a new eye size)");
+            return false;
+        }
+    bool any = false;
+    for (ID3D12Resource* p : fr) any = any || c.shadows.count(p);
+    if (!any) return true;
+    if (g.f) wait_value(g, g.v);
+    uint32_t n = 0;
+    for (ID3D12Resource* p : fr) {
+        auto it = c.shadows.find(p);
+        if (it == c.shadows.end()) continue;
+        Shadow& s = it->second;
+        if (s.res) {
+            const uint64_t to = s.buffer ? s.res->GetGPUVirtualAddress() : 0;
+            if (to)
+                c.vas.erase(std::remove_if(c.vas.begin(), c.vas.end(), [&](const VaRange& x) { return x.to == to; }),
+                            c.vas.end());
+            s.res->Release();
+        }
+        c.shadows.erase(it);
+        c.firstList.erase(p);
+        if (p == g.fixDepth) g.fixDepth = nullptr, g.fixSearched = false;
+        ++n;
+    }
+    c.rtv.clear();
+    c.dsv.clear();
+    c.uavCpu.clear();
+    c.nRtv = c.nDsv = 0;
+    publish(c);
+    g.scanNext = true;
+    const bool qq = g_quiet;
+    g_quiet = false;
+    L("live: frame %u: the game destroyed %u resources the focus views had copies of: their copies dropped", g.frames,
+      n);
+    g_quiet = qq;
+    return true;
+}
+
 // ---- The fixation distance (Sim-QVFR's convergence: both eyes' boxes meet where the player looks) ----
 // Where to read: the left eye's gaze with no convergence, as tangents (Sim-QVFR's qvfr_set_fixation_aim), else the
 // left box's centre. The answer: metres along that ray, 0 until a read came back.
@@ -2264,6 +2394,7 @@ void live_run(ID3D12CommandQueue* q, std::vector<const ListRec*>& lists, bool pa
     step("enter");
     Chain& c = g.c;
     g.q = q;
+    if (!drop_freed(g)) return;
     c.lists = lists;
     const size_t had = c.shadows.size();
     g_quiet = g.ready;
@@ -2626,9 +2757,10 @@ void live_after_submit(ID3D12CommandQueue* q, size_t si) {
 
 bool live_start(ID3D12Device* d, ID3D12Resource* eyeTex, uint32_t eye, float zoom, const char* logPath) {
     Live& g = g_live;
-    if (!g_log && fopen_s(&g_log, logPath, "w") != 0) g_log = nullptr;
+    if (!g_log && (g_log = _fsopen(logPath, "w", _SH_DENYWR)) == nullptr) g_log = nullptr;
     g.d = d;
     g.eyeTex = eyeTex;
+    tag_freed(eyeTex);
     g.eye = eye;
     g.zoom = zoom;
     {
@@ -2656,6 +2788,7 @@ bool live_start(ID3D12Device* d, ID3D12Resource* eyeTex, uint32_t eye, float zoo
 
 void live_set_right(ID3D12Resource* t) {
     g_live.eyeTex2 = t;
+    tag_freed(t);
 }
 void live_set_right_later(bool later) {
     g_live.rightLater = later;
@@ -2905,7 +3038,7 @@ void focus_begin(ID3D12Device* d, uint32_t eyeW, uint32_t eyeH, float zoom, floa
     g.h = eyeH;
     g.zoom = zoom;
     g.log = logPath ? logPath : "";
-    if (!g_log && logPath && fopen_s(&g_log, logPath, "w") != 0) g_log = nullptr;
+    if (!g_log && logPath && (g_log = _fsopen(logPath, "w", _SH_DENYWR)) == nullptr) g_log = nullptr;
     L("focus: looking for the eye image (%ux%u), zoom %.2f, size share %.2f", eyeW, eyeH, zoom, scale);
     g_live.scaleSet = scale;
     g.on = true;

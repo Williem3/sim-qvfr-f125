@@ -2,6 +2,7 @@
 
 #include <windows.h>
 
+#include <atomic>
 #include <map>
 #include <mutex>
 
@@ -48,6 +49,64 @@ HeapInfo props_of(const D3D12_HEAP_PROPERTIES* p) {
     return p ? info_of(*p) : HeapInfo{D3D12_HEAP_TYPE_DEFAULT, false};
 }
 
+// When the game destroys a buffer (or a heap) it noted, its note goes: a small object of ours rides on it as private
+// data (SetPrivateDataInterface), and D3D12 releases it as the buffer is destroyed. A note never outlives its buffer,
+// so no lookup hands out a buffer the game has freed.
+// {6C1F3A2E-8B4D-4E71-9A52-3D10E647B10C}
+const GUID kGoneGuid = {0x6c1f3a2e, 0x8b4d, 0x4e71, {0x9a, 0x52, 0x3d, 0x10, 0xe6, 0x47, 0xb1, 0x0c}};
+std::atomic<uint64_t> g_gone{0};  // notes dropped (the report)
+struct Gone final : IUnknown {
+    std::atomic<ULONG> refs{1};
+    uint64_t va = 0;
+    ID3D12Resource* res = nullptr;  // weak: what the note named
+    ID3D12Heap* heap = nullptr;     // weak
+    HRESULT STDMETHODCALLTYPE QueryInterface(REFIID riid, void** ppv) override {
+        if (!ppv) return E_POINTER;
+        if (riid == __uuidof(IUnknown)) {
+            *ppv = static_cast<IUnknown*>(this);
+            AddRef();
+            return S_OK;
+        }
+        *ppv = nullptr;
+        return E_NOINTERFACE;
+    }
+    ULONG STDMETHODCALLTYPE AddRef() override { return ++refs; }
+    ULONG STDMETHODCALLTYPE Release() override {
+        const ULONG n = --refs;
+        if (n == 0) {
+            forget();
+            delete this;
+        }
+        return n;
+    }
+    void forget() {
+        std::lock_guard<std::mutex> lock(g_mutex);
+        if (res) {
+            auto it = g_ranges.find(va);
+            if (it != g_ranges.end() && it->second.resource == res) {
+                g_ranges.erase(it);
+                ++g_gone;
+            }
+        }
+        if (heap)
+            for (auto it = g_heapRanges.begin(); it != g_heapRanges.end();)
+                if (it->second.heap == heap && !it->second.whole) {
+                    it = g_heapRanges.erase(it);
+                    ++g_gone;
+                } else {
+                    ++it;
+                }
+    }
+};
+void ride_on(ID3D12Object* o, uint64_t va, ID3D12Resource* res, ID3D12Heap* heap) {
+    Gone* g = new Gone;
+    g->va = va;
+    g->res = res;
+    g->heap = heap;
+    o->SetPrivateDataInterface(kGoneGuid, g);  // holds it until the object is destroyed
+    g->Release();
+}
+
 void note(HRESULT hr, void** ppv, HeapInfo heap, ID3D12Heap* placedIn = nullptr, uint64_t placedAt = 0) {
     if (FAILED(hr) || !ppv || !*ppv) return;
     ID3D12Resource* r = nullptr;
@@ -56,13 +115,21 @@ void note(HRESULT hr, void** ppv, HeapInfo heap, ID3D12Heap* placedIn = nullptr,
     if (d.Dimension == D3D12_RESOURCE_DIMENSION_BUFFER) {
         const uint64_t va = r->GetGPUVirtualAddress();
         if (va) {
-            std::lock_guard<std::mutex> lock(g_mutex);
-            g_ranges[va] = Range{va + d.Width, r, heap.type, heap.cpuVisible};
-            if (placedIn && va >= placedAt) {
-                const uint64_t base = va - placedAt;
-                if (g_heapRanges.find(base) == g_heapRanges.end())
-                    g_heapRanges[base] = HeapRange{base + placedIn->GetDesc().SizeInBytes, placedIn, nullptr, false};
+            bool newHeap = false;
+            const uint64_t heapSize = placedIn ? placedIn->GetDesc().SizeInBytes : 0;
+            {
+                std::lock_guard<std::mutex> lock(g_mutex);
+                g_ranges[va] = Range{va + d.Width, r, heap.type, heap.cpuVisible};
+                if (placedIn && va >= placedAt) {
+                    const uint64_t base = va - placedAt;
+                    if (g_heapRanges.find(base) == g_heapRanges.end()) {
+                        g_heapRanges[base] = HeapRange{base + heapSize, placedIn, nullptr, false};
+                        newHeap = true;
+                    }
+                }
             }
+            ride_on(r, va, r, nullptr);
+            if (newHeap) ride_on(placedIn, 0, nullptr, placedIn);
         }
     }
     r->Release();
