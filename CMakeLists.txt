@@ -41,7 +41,7 @@ if(F125_DEV)
 
   add_executable(f1focus_stresstest ${CMAKE_CURRENT_LIST_DIR}/testgame/stresstest.cpp ${F1FOCUS_SOURCES})
   target_include_directories(f1focus_stresstest PRIVATE ${F1FOCUS})
-  target_link_libraries(f1focus_stresstest PRIVATE d3d12 dbghelp)
+  target_link_libraries(f1focus_stresstest PRIVATE d3d12 dxgi d3dcompiler dbghelp)
   target_compile_options(f1focus_stresstest PRIVATE /Zi)
   target_link_options(f1focus_stresstest PRIVATE /DEBUG)
 endif()

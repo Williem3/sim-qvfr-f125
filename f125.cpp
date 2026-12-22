@@ -74,6 +74,15 @@ class Focus final : public sqvfr::FocusImages {
         std::snprintf(line, sizeof(line), "f125 mod: settings: guard band %.0f%%, mip bias %.2f%s", (guard - 1) * 100.0,
                       mipBias_, guard > 1 || mipBias_ != 0 ? "" : " (both off)");
         log(line);
+        const f1f::FocusTest test = read_test();
+        f1f::focus_set_test(test);
+        std::snprintf(
+            line, sizeof(line),
+            "f125 mod: test switches: stage %d, fill %d, right eye %d, draws off %d, indirect off %d, compute "
+            "off %d, copies off %d, lists %u, wait %d",
+            test.stage, test.fill, test.right, test.skipDraws, test.skipIndirect, test.skipCompute, test.skipCopies,
+            test.maxLists, test.wait);
+        log(line);
         // The focus view covers the box (zoom 1/box); its image is box x pixel scale of the eye each way (and the guard
         // band's more round it).
         const float zoom = float(1.0 / box_);
@@ -153,6 +162,24 @@ class Focus final : public sqvfr::FocusImages {
 
   private:
     void log(const char* line) { host_->log(SQVFR_LOG_INFO, line); }
+    // settings.json's test switches (their defaults are the normal run), at the start only
+    f1f::FocusTest read_test() const {
+        const auto number = [&](const char* key, long long def, long long least, long long most) {
+            const long long v = sqvfr::setting_int(host_, key, def);
+            return v >= least && v <= most ? v : def;
+        };
+        f1f::FocusTest t;
+        t.stage = int(number("test_stage", t.stage, 1, 4));
+        t.fill = int(number("test_fill", t.fill, 0, 2));
+        t.right = sqvfr::setting_on(host_, "test_right_eye", t.right);
+        t.skipDraws = sqvfr::setting_on(host_, "test_no_draws", false);
+        t.skipIndirect = sqvfr::setting_on(host_, "test_no_indirect", false);
+        t.skipCompute = sqvfr::setting_on(host_, "test_no_compute", false);
+        t.skipCopies = sqvfr::setting_on(host_, "test_no_copies", false);
+        t.maxLists = uint32_t(number("test_lists", 0, 0, 200));
+        t.wait = sqvfr::setting_on(host_, "test_wait", false);
+        return t;
+    }
     // settings.json's mip_bias: 0 (off) to -2 (sharper textures in the focus views)
     float read_mip_bias() const {
         const double b = sqvfr::setting_float(host_, "mip_bias", 0.0);

@@ -39,6 +39,18 @@ void focus_set_zoom(float zoom, float zoomY);
 void focus_pause(bool on);
 // The focus box's half extent the focus image was drawn with.
 void focus_box_used(double& box, double& boxY);
+// Test switches (the mod's settings, read at the start): one signed build tries many things. The defaults are the normal
+// run.
+struct FocusTest {
+    int stage = 4;      // 1: only find the eyes; 2: and copy, look for the camera; 3: and replay, not shown; 4: all
+    int fill = 1;       // the copies' first contents: 0 none; 1 on the game's queue; 2 on our own (as up to 0.2.4)
+    bool right = true;  // the right eye's own pass
+    bool skipDraws = false, skipIndirect = false, skipCompute = false, skipCopies = false;  // left out of the replay
+    uint32_t maxLists = 0;  // the chain's first lists only (0: all)
+    bool wait = false;      // each replay's end awaited (slow)
+};
+// Before focus_begin.
+void focus_set_test(const FocusTest& t);
 // Before focus_begin: the guard band (1: none; 1.1: the views drawn 10% wider and higher than the box, their middle
 // handed on). focus_begin's `scale` is then the guard's larger image (scale x guard).
 void focus_set_guard(float guard);

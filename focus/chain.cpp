@@ -27,6 +27,7 @@
 #include "buffers.h"
 #include "camera.h"
 #include "descriptors.h"
+#include "focus_mod.h"
 #include "recorder.h"
 #include "scene.h"
 #include "shaders.h"
@@ -35,6 +36,7 @@ namespace f1f {
 namespace {
 
 FILE* g_log = nullptr;
+FocusTest g_test;        // the mod's test switches (set before focus_begin)
 bool g_quiet = false;    // the live chain: no per-frame lines
 bool g_gpuRead = false;  // lab: constant blocks by GPU copies only (to compare)
 // Each eye's projection as its camera was found (for the fixation read): NDC = (xs tanX + ax, ys tanY + ay).
@@ -176,10 +178,12 @@ struct Exec {
     ID3D12GraphicsCommandList* l = nullptr;
     ID3D12Fence* f = nullptr;
     uint64_t v = 0;
-    bool submit(const char* what) {
+    // `on`: another queue than our own (the game's, for what reads the game's resources)
+    bool submit(const char* what, ID3D12CommandQueue* on = nullptr) {
+        if (!on) on = q;
         ID3D12CommandList* ls[] = {l};
-        q->ExecuteCommandLists(1, ls);
-        q->Signal(f, ++v);
+        on->ExecuteCommandLists(1, ls);
+        on->Signal(f, ++v);
         HANDLE ev = CreateEventA(nullptr, FALSE, FALSE, nullptr);
         f->SetEventOnCompletion(v, ev);
         const DWORD w = WaitForSingleObject(ev, 30000);
@@ -331,8 +335,9 @@ struct Shadow {
     uint32_t subs = 1;
     std::vector<D3D12_RESOURCE_STATES> initial, now;
     std::vector<bool> initialKnown;
-    bool filled = false;  // started with the game's contents (or tried)
-    bool scaled = false;  // made at the focus views' size (SizeMap)
+    bool filled = false;   // started with the game's contents (or tried)
+    bool scaled = false;   // made at the focus views' size (SizeMap)
+    bool display = false;  // a swapchain's back buffer (the game's picture on the monitor)
 };
 
 struct VaRange {
@@ -434,6 +439,11 @@ void want(Chain& c, ID3D12Resource* r, const char* why, std::map<std::string, ui
         }
     }
     Shadow s;
+    {
+        D3D12_HEAP_PROPERTIES hp{};
+        D3D12_HEAP_FLAGS hf{};
+        s.display = SUCCEEDED(r->GetHeapProperties(&hp, &hf)) && (hf & D3D12_HEAP_FLAG_ALLOW_DISPLAY);
+    }
     s.desc = r->GetDesc();
     s.buffer = s.desc.Dimension == D3D12_RESOURCE_DIMENSION_BUFFER;
     if (!s.buffer) {
@@ -612,7 +622,18 @@ bool create(Chain& c) {
 }
 
 // Buffers start with the game's contents (they often hold data the chain only reads, next to what it writes).
-void fill_buffers(Chain& c, Exec& ex) {
+// The copies run on the game's own queue, after the lists it just submitted: the game's resources are then in the states
+// those lists left them in, and nothing of the game's writes them meanwhile. A swapchain's back buffer is never touched:
+// a barrier on it from another queue than its swapchain's, or while it isn't the current one, removes the device
+// (DXGI_ERROR_ACCESS_DENIED: F1 25's crash in the loading screen up to 0.2.4). Its copy starts empty.
+// False: the device was removed.
+bool fill_buffers(Chain& c, Exec& ex, ID3D12CommandQueue* gameQueue) {
+    if (g_test.fill == 0) {
+        for (auto& kv : c.shadows) kv.second.filled = true;
+        L("fill: off (test switch): the copies start empty");
+        return true;
+    }
+    ID3D12CommandQueue* const on = g_test.fill == 2 ? nullptr : gameQueue;  // 2: our own queue, as up to 0.2.4
     // the game buffer's state at the end of the recording: its last transition
     std::map<ID3D12Resource*, D3D12_RESOURCE_STATES> last;
     std::set<ID3D12Resource*> perSub;
@@ -630,7 +651,7 @@ void fill_buffers(Chain& c, Exec& ex) {
                             perSub.insert(bs[i].Transition.pResource);
                     }
             }
-    uint32_t n = 0, nt = 0, skippedPerSub = 0;
+    uint32_t n = 0, nt = 0, skippedPerSub = 0, display = 0;
     for (auto& kv : c.shadows) {
         const bool tex = !kv.second.buffer;
         // a scaled copy starts with the top-left corner of the game's (whole is too big; depth can't be copied in part)
@@ -640,6 +661,10 @@ void fill_buffers(Chain& c, Exec& ex) {
         }
         if (kv.second.filled) continue;
         kv.second.filled = true;
+        if (kv.second.display) {
+            ++display;
+            if (g_test.fill != 2) continue;
+        }
         if (tex && perSub.count(kv.first)) {
             ++skippedPerSub;
             continue;
@@ -697,11 +722,19 @@ void fill_buffers(Chain& c, Exec& ex) {
             ex.l->Reset(ex.a, nullptr);
             continue;
         }
-        ex.submit("fill");
+        if (!ex.submit("fill", on)) {
+            const D3D12_RESOURCE_DESC& fd = kv.second.desc;
+            L("  the fill that failed: %s %llux%u format %u flags %x, state %x%s", tex ? "texture" : "buffer",
+              (unsigned long long)fd.Width, fd.Height, unsigned(fd.Format), unsigned(fd.Flags), unsigned(st),
+              kv.second.display ? ", a back buffer" : "");
+            return false;
+        }
         ++(tex ? nt : n);
     }
-    L("filled from the game: %u buffers, %u textures (%u textures with per-subresource states left empty)", n, nt,
-      skippedPerSub);
+    L("filled from the game (%s queue): %u buffers, %u textures (%u textures with per-subresource states left empty, "
+      "%u back buffers of the monitor's picture%s)",
+      on ? "its own" : "our", n, nt, skippedPerSub, display, on ? " left alone" : "");
+    return true;
 }
 
 // 3. The mirror names the shadows; the camera blocks get narrowed copies.
@@ -755,6 +788,7 @@ bool read_many(ID3D12Device* d, const std::vector<std::pair<uint64_t, uint32_t>>
     static Exec* ex = nullptr;
     static ID3D12Resource* rb = nullptr;
     static uint64_t rbSize = 0;
+    if (d->GetDeviceRemovedReason() != S_OK) return false;  // nothing can be read (and nothing made) any more
     if (!ex) ex = new Exec(d);
     out.assign(want.size(), {});
     std::vector<uint64_t> at(want.size(), ~uint64_t(0));
@@ -795,7 +829,9 @@ bool read_many(ID3D12Device* d, const std::vector<std::pair<uint64_t, uint32_t>>
         if (rb) rb->Release();
         rbSize = total * 2;
         rb = make_buffer(d, D3D12_HEAP_TYPE_READBACK, rbSize, D3D12_RESOURCE_STATE_COPY_DEST);
+        if (!rb) rbSize = 0;
     }
+    if (!rb || !ex->l) return false;
     for (size_t i = 0; i < want.size(); ++i)
         if (at[i] != ~uint64_t(0)) ex->l->CopyBufferRegion(rb, at[i], bs[i].resource, bs[i].offset, want[i].second);
 #ifdef F1F_LAB
@@ -1138,7 +1174,28 @@ void to_state(Chain&, ID3D12GraphicsCommandList* l, Shadow& s, UINT sub, D3D12_R
 
 struct Counts {
     uint32_t draws = 0, dispatches = 0, barriers = 0, copies = 0, skippedWrites = 0, clears = 0, imm = 0;
+    uint32_t switchedOff = 0;  // left out by a test switch
 };
+// The test switches that leave a kind of work out of the replay.
+bool test_skips(Op o) {
+    switch (o) {
+        case Op::Draw:
+        case Op::DrawIndexed:
+            return g_test.skipDraws;
+        case Op::Indirect:
+            return g_test.skipIndirect;
+        case Op::Dispatch:
+        case Op::ClearUavU:
+        case Op::ClearUavF:
+            return g_test.skipCompute;
+        case Op::Copy:
+        case Op::Resolve:
+        case Op::WriteImm:
+            return g_test.skipCopies;
+        default:
+            return false;
+    }
+}
 
 // The replay's trail: where the live replay is (list, op, op type), read by the replay watch and after a fault.
 std::atomic<uint64_t> g_crumb{0};
@@ -1167,6 +1224,10 @@ void replay_list(Chain& c, ID3D12GraphicsCommandList* l, const ListRec* lr, uint
         for (uint32_t j = 0; j < lr->ops.size() && j < limit; ++j) {
             if (skip.count({li, j})) continue;
             const Rec& r = lr->ops[j];
+            if (test_skips(r.op)) {
+                ++n.switchedOff;
+                continue;
+            }
             crumb(li, j, r.op);
             const uint8_t* p = lr->arena.data() + r.off;
             switch (r.op) {
@@ -1739,7 +1800,7 @@ bool focus_chain_test(ID3D12Device* d, uint32_t eye, uint32_t first, uint32_t la
     d->CreateDescriptorHeap(&hd, IID_PPV_ARGS(&c.uavHeap));
 
     Exec ex(d);
-    fill_buffers(c, ex);
+    fill_buffers(c, ex, nullptr);
     // focus centre: the middle of the eye's own projection is not the image centre; the lab uses the image centre
     remap_descriptors(c, eye, zoom, 0.0f, 0.0f);
     SkipSet skip;
@@ -2384,7 +2445,8 @@ int replay_filter(EXCEPTION_POINTERS* e) {
     return EXCEPTION_EXECUTE_HANDLER;
 }
 void replay_all(Chain& c, ID3D12GraphicsCommandList* l, Counts& n, const SkipSet& skip) {
-    for (uint32_t li = 0; li < c.lists.size(); ++li) replay_list(c, l, c.lists[li], li, n, skip, ~0u);
+    const uint32_t most = g_test.maxLists ? g_test.maxLists : ~0u;  // the test switch: the chain's first lists only
+    for (uint32_t li = 0; li < c.lists.size() && li < most; ++li) replay_list(c, l, c.lists[li], li, n, skip, ~0u);
 }
 bool replay_guarded(Chain& c, ID3D12GraphicsCommandList* l, Counts& n, const SkipSet& skip) {
     __try {
@@ -2479,8 +2541,16 @@ void live_run(ID3D12CommandQueue* q, std::vector<const ListRec*>& lists, bool pa
         if (g.ready) L("frame %u: %zu new resources to shadow", g.frames, c.shadows.size() - had);
         g.setupRun = true;
         create(c);
-        fill_buffers(c, *g.ex);
-        set_initial(c, *g.ex);
+        const bool filled = fill_buffers(c, *g.ex, q);
+        if (filled) set_initial(c, *g.ex);
+        const HRESULT rr = g.d->GetDeviceRemovedReason();
+        if (!filled || rr != S_OK) {
+            if (g_trail) g_trail->removed = int32_t(rr);
+            char why[128];
+            std::snprintf(why, sizeof(why), "making the copies failed (device 0x%08X)", unsigned(rr));
+            live_stop(why);
+            return;
+        }
         g.ready = true;
         publish(c);
         g.scanNext = true;
@@ -2550,14 +2620,17 @@ void live_run(ID3D12CommandQueue* q, std::vector<const ListRec*>& lists, bool pa
     // No camera (a loading screen, a menu): nothing replayed, the game's eyes go on as they are. The right eye's own
     // pass goes on from the left chain's shadows, so it waits for a left eye that ran in this frame.
     {
-        const bool noCam = !g.camOk[g.eye] || (g.eye == 1 && partial && g.leftSkipped);
+        // (the test switch stage 2 ends here too: the copies made and the camera looked for, nothing replayed)
+        const bool noCam = !g.camOk[g.eye] || (g.eye == 1 && partial && g.leftSkipped) || g_test.stage < 3;
         if (g.eye == 0) g.leftSkipped = noCam;
         if (noCam != g.camGate) {
             g.camGate = noCam;
             const bool qq = g_quiet;
             g_quiet = false;
-            L(noCam ? "live: frame %u: no camera of the game's (a loading screen or a menu): the focus views wait"
-                    : "live: frame %u: the game's camera found: the focus views are drawn",
+            L(noCam && g.camOk[g.eye]
+                  ? "live: frame %u: the game's camera found; nothing replayed (test switch: stage 2)"
+              : noCam ? "live: frame %u: no camera of the game's (a loading screen or a menu): the focus views wait"
+                      : "live: frame %u: the game's camera found: the focus views are drawn",
               g.frames);
             g_quiet = qq;
         }
@@ -2710,6 +2783,27 @@ void live_run(ID3D12CommandQueue* q, std::vector<const ListRec*>& lists, bool pa
     step("submitted");
     q->Signal(g.f, ++g.v);
     g.slotV[slot] = g.v;
+    if (g.ran < 4) {
+        const bool qq = g_quiet;
+        g_quiet = false;
+        L("live: replay %u (eye %u): %zu lists, draws %u, dispatches %u, copies %u, clears %u, writes left out %u, "
+          "switched off %u",
+          g.ran, g.eye, c.lists.size(), n.draws, n.dispatches, n.copies, n.clears, n.skippedWrites, n.switchedOff);
+        g_quiet = qq;
+    }
+    if (g_test.wait) {  // the test switch: this replay's own end awaited, so a removed device names the run that did it
+        step("waiting for the GPU (test switch)");
+        wait_value(g, g.v);
+        const HRESULT rr = g.d->GetDeviceRemovedReason();
+        if (rr != S_OK) {
+            if (g_trail) g_trail->removed = int32_t(rr);
+            char why[128];
+            std::snprintf(why, sizeof(why), "replay %u (eye %u) removed the device (0x%08X)", g.ran, g.eye,
+                          unsigned(rr));
+            live_stop(why);
+            return;
+        }
+    }
 #ifdef F1F_LAB
     if (listTime) {
         wait_value(g, g.v);
@@ -2753,7 +2847,7 @@ void live_run(ID3D12CommandQueue* q, std::vector<const ListRec*>& lists, bool pa
     }
     // handed on only when each eye drawn so far was narrowed (no camera in a menu or a loading screen: the core then
     // shows the game's eyes as they are)
-    if (g.out) g.outReady = g.camOk[0] && (g.camOk[1] || !g.eyeTex2 || !g.rightRan);
+    if (g.out) g.outReady = g_test.stage >= 4 && g.camOk[0] && (g.camOk[1] || !g.eyeTex2 || !g.rightRan);
     ++g.ran;
     QueryPerformanceCounter(&t1);
     QueryPerformanceFrequency(&fq);
@@ -2771,7 +2865,7 @@ void live_run(ID3D12CommandQueue* q, std::vector<const ListRec*>& lists, bool pa
 void live_after_submit(ID3D12CommandQueue* q, size_t si) {
     TrailScope trailScope("after a submit");
     Live& g = g_live;
-    if (g.busy || g.broken) return;
+    if (g.busy || g.broken || g_test.stage < 2) return;
     if (g_paused.load()) {  // Sim-QVFR's Stock: no focus views (nothing handed on)
         g.outReady = false;
         return;
@@ -2862,6 +2956,7 @@ bool live_start(ID3D12Device* d, ID3D12Resource* eyeTex, uint32_t eye, float zoo
 }
 
 void live_set_right(ID3D12Resource* t) {
+    if (!g_test.right) t = nullptr;  // the test switch: the left eye's view in both halves
     g_live.eyeTex2 = t;
     tag_freed(t);
 }
@@ -3132,6 +3227,10 @@ void focus_begin(ID3D12Device* d, uint32_t eyeW, uint32_t eyeH, float zoom, floa
     if (!g_log && logPath && (g_log = _fsopen(logPath, "w", _SH_DENYWR)) == nullptr) g_log = nullptr;
     if (logPath) trail_open(logPath);
     L("focus: looking for the eye image (%ux%u), zoom %.2f, size share %.2f", eyeW, eyeH, zoom, scale);
+    L("test switches: stage %d, fill %d, right eye %d, draws off %d, indirect off %d, compute off %d, copies off %d, "
+      "lists %u, wait %d",
+      g_test.stage, g_test.fill, g_test.right, g_test.skipDraws, g_test.skipIndirect, g_test.skipCompute,
+      g_test.skipCopies, g_test.maxLists, g_test.wait);
     g_live.scaleSet = scale;
     g.on = true;
     set_after_submit(&detect_after_submit);
@@ -3193,6 +3292,10 @@ void focus_set_zoom(float zoom, float zoomY) {
 
 void focus_pause(bool on) {
     g_paused = on;
+}
+
+void focus_set_test(const FocusTest& t) {
+    g_test = t;
 }
 
 void focus_set_guard(float guard) {

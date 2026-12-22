@@ -60,6 +60,14 @@ When the eyes finish in separate lists (F1 25), the right eye replays only the l
 - **Crash trail.** A small file next to the focus log (`.trail`, mapped into memory, so it survives a crash) names
   the step the focus views are in and the replay's list and op; the next launch writes where the last one ended into
   the focus log. A removed D3D12 device is logged with its reason at once, also while the focus views wait.
+- **The monitor's picture.** The first contents of the copies are read on the game's own queue, after the lists it just
+  submitted, and a swapchain's back buffer is never touched: up to 0.2.4 a queue of the mod's own put a barrier on it,
+  which removes the device (`DXGI_ERROR_ACCESS_DENIED`, F1 25's crash in the loading screen). `f1focus_stresstest`
+  shows it (`window=2 fill=2`).
+- **Test switches** (`settings.json`, "finding a crash", at the next start; the defaults are the normal run): how far
+  the focus views go (`test_stage`), how the copies are filled (`test_fill`), the right eye's pass, kinds of work left
+  out of the replay (draws, indirect draws, compute, copies), only the first lists, and waiting for each replay. The
+  focus log says which are set.
 - **Mod settings** (`settings.json`, the launcher's Game tab), both off by default: **mip bias** (`mip_bias`, 0 to -2,
   live): the focus views run on mirrors of the game's shader-visible sampler heaps with the bias added (samplers in
   root signatures keep theirs; the log says how many were biased). **Guard band** (`guard_percent`, 0 to 20 %, at the
@@ -67,9 +75,9 @@ When the eyes finish in separate lists (F1 25), the right eye replays only the l
   handed on, so screen-space effects that break at an image's edge stay outside the box.
 - **Constant blocks** are read straight from CPU-visible memory (streaming loads), so the CPU never waits on the GPU.
 - **Tested** in the headset with a small D3D12/OpenVR test program (both eyes, gaze, focus sizes from 0.14x to 1.16x of
-  the eye) and against a PIX capture of an F1 25 frame offline. In F1 25 itself, with the signed 2.0.4-f125test1 core
-  under the anti-cheat: the game starts and the core runs; the unsigned mod is refused before it loads, as it should
-  be. Its own run in F1 25 waits for a signed build of this mod.
+  the eye) and against a PIX capture of an F1 25 frame offline. In F1 25 itself, with the signed
+  2.0.4-f125test2 core and the signed 0.2.3 under the anti-cheat: the mod loads and finds both eyes, then the game
+  crashed in the loading screen (see The monitor's picture). 0.2.5's fix waits for a signed build.
   The right eye's own pass could not be checked in the capture (its right eye renders black there).
 
 ## Build

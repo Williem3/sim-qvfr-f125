@@ -28,6 +28,83 @@
       "step": 1,
       "unit": "%",
       "default": 0
+    },
+    {
+      "type": "section",
+      "label": "Focus views: finding a crash",
+      "help": "For tests only. All of these apply at the next start; the defaults are the normal run.",
+      "collapsed": true
+    },
+    {
+      "type": "slider",
+      "key": "test_stage",
+      "label": "How far the focus views go",
+      "help": "1: only find the game's eye images. 2: also copy its textures and look for its camera. 3: also draw the focus views, without showing them. 4: everything.",
+      "tooltip": "4 = the normal run.",
+      "min": 1,
+      "max": 4,
+      "step": 1,
+      "default": 4
+    },
+    {
+      "type": "slider",
+      "key": "test_fill",
+      "label": "First contents of the copies",
+      "help": "0: none (the copies start empty). 1: copied on the game's own queue. 2: copied on a queue of the mod's own, as up to 0.2.4 (this crashed).",
+      "tooltip": "1 = the normal run.",
+      "min": 0,
+      "max": 2,
+      "step": 1,
+      "default": 1
+    },
+    {
+      "type": "toggle",
+      "key": "test_right_eye",
+      "label": "Draw the right eye's own focus view",
+      "help": "Off: the left eye's view is shown to both eyes (wrong in the headset; only to find a crash).",
+      "default": true
+    },
+    {
+      "type": "toggle",
+      "key": "test_no_draws",
+      "label": "Leave out: draws",
+      "default": false
+    },
+    {
+      "type": "toggle",
+      "key": "test_no_indirect",
+      "label": "Leave out: indirect draws",
+      "default": false
+    },
+    {
+      "type": "toggle",
+      "key": "test_no_compute",
+      "label": "Leave out: compute work",
+      "default": false
+    },
+    {
+      "type": "toggle",
+      "key": "test_no_copies",
+      "label": "Leave out: copies",
+      "default": false
+    },
+    {
+      "type": "slider",
+      "key": "test_lists",
+      "label": "Only the first command lists",
+      "help": "The replay stops after this many of the game's command lists.",
+      "tooltip": "0 = all.",
+      "min": 0,
+      "max": 200,
+      "step": 1,
+      "default": 0
+    },
+    {
+      "type": "toggle",
+      "key": "test_wait",
+      "label": "Wait for each focus view",
+      "help": "Slow. After a crash the log names the exact replay that caused it.",
+      "default": false
     }
   ]
 }
